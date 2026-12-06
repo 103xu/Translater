@@ -1,8 +1,10 @@
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -14,29 +16,35 @@ namespace Translater
     internal sealed class TranslationPopup : IDisposable
     {
         private readonly Border paper;
-        private readonly TextBox body;
+        private readonly RichTextBox body;
         private readonly ContextMenu menu;
         private readonly MenuItem copy, retry;
         private readonly StringBuilder translation = new StringBuilder();
         private HwndSource source;
+        private Drawing.Icon icon;
         private SelectionContext context;
         private Drawing.Rectangle bounds, original;
-        private Drawing.Point dragStart, ownerPosition;
-        private bool placed, dragging, waiting, failed;
+        private Drawing.Point dragStart;
+        private PopupPlacement placement;
+        private bool dragging, waiting, failed;
         private int edges;
         private double scale = 1;
-        public bool Visible { get; private set; }
-        public bool ContainsFocus
+        // A minimized owner hides the HWND, but its translation is still open.
+        public bool IsOpen { get { return source != null; } }
+        public PopupPlacement Placement { get { return placement; } }
+        public event Action<PopupPlacement> PlacementChanged;
+        public bool HasFocus(IntPtr foreground)
         {
-            get { return source != null && (Native.GetForegroundWindow() == source.Handle || menu.IsOpen); }
+            return source != null && (foreground == source.Handle || menu.IsOpen);
         }
         public event EventHandler Dismissed;
         public event EventHandler RetryRequested;
 
-        public TranslationPopup()
+        internal TranslationPopup(PopupPlacement initialPlacement)
         {
-            body = new TextBox {
-                IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
+            placement = initialPlacement;
+            body = new RichTextBox {
+                IsReadOnly = true, IsUndoEnabled = false,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 Background = Brushes.Transparent, BorderThickness = new Thickness(0),
@@ -46,6 +54,11 @@ namespace Translater
                 FontFamily = new FontFamily(new Uri(AppDomain.CurrentDomain.BaseDirectory),
                     "./fonts/#Ubuntu, ./fonts/#Noto Sans CJK SC, Microsoft YaHei UI")
             };
+            body.Document.PagePadding = new Thickness(0);
+            body.Document.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+            var paragraphs = new Style(typeof(Paragraph));
+            paragraphs.Setters.Add(new Setter(Block.MarginProperty, new Thickness(0)));
+            body.Document.Resources.Add(typeof(Paragraph), paragraphs);
             paper = new Border {
                 Background = new SolidColorBrush(Color.FromArgb(225,250,248,241)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(136,150,154,151)),
@@ -56,7 +69,7 @@ namespace Translater
             copy = new MenuItem { Header = "复制译文" };
             copy.Click += delegate {
                 try { Forms.Clipboard.SetDataObject(translation.ToString(), true, 3, 30); }
-                catch (ExternalException) { body.Text = translation + "\n\n复制失败，请重试。"; }
+                catch (ExternalException) { SetText(translation + "\n\n复制失败，请重试。"); }
             };
             retry = new MenuItem { Header = "重试" };
             retry.Click += delegate { if (RetryRequested != null) RetryRequested(this, EventArgs.Empty); };
@@ -70,114 +83,146 @@ namespace Translater
             paper.PreviewMouseLeftButtonDown += Down;
             paper.PreviewMouseMove += Move;
             paper.PreviewMouseLeftButtonUp += delegate { if (dragging) paper.ReleaseMouseCapture(); };
-            paper.LostMouseCapture += delegate { dragging = false; };
+            paper.LostMouseCapture += delegate {
+                if (!dragging) return;
+                dragging = false;
+                if (original != bounds) SavePlacement();
+            };
             paper.PreviewKeyDown += delegate(object sender, KeyEventArgs e) {
                 if (e.Key == Key.Escape) { Dismiss(); e.Handled = true; }
             };
         }
 
-        public void BeginTranslation(SelectionContext selection)
+        public bool BeginTranslation(SelectionContext selection)
         {
+            if (source != null && GetWindow(source.Handle, GW_OWNER) != selection.Window) return false;
+            if (!IsWindow(selection.Window)) return false;
             context = selection;
-            RECT owner;
-            if (!GetWindowRect(context.Window, out owner)) return;
-            ownerPosition = new Drawing.Point(owner.Left, owner.Top);
-            scale = Math.Max(1, GetDpiForWindow(context.Window)) / 96.0;
             if (source == null)
             {
                 var options = new HwndSourceParameters("划译译文") {
-                    WindowStyle = unchecked((int)0x80000000),
-                    ExtendedWindowStyle = 0x08000000 | 0x80 | 0x8,
+                    WindowStyle = WS_POPUP,
+                    ExtendedWindowStyle = WS_EX_TOOLWINDOW,
+                    ParentWindow = selection.Window,
                     Width = 520, Height = 280, UsesPerPixelTransparency = true
                 };
-                source = new HwndSource(options);
+                // The source application can close between mouse-up and CreateWindowEx.
+                try { source = new HwndSource(options); }
+                catch (Win32Exception) { return false; }
+                source.Disposed += SourceDisposed;
+                if (icon == null) icon = Program.LoadIcon(32);
+                SendMessage(source.Handle, 0x80, IntPtr.Zero, icon.Handle);
+                SendMessage(source.Handle, 0x80, new IntPtr(1), icon.Handle);
+                source.SizeToContent = SizeToContent.Manual;
                 source.RootVisual = paper;
                 source.AddHook(WindowMessage);
             }
-            SetWindowLongPtr(source.Handle, -8, context.Window);
-            var area = AvailableArea();
-            if (!placed)
+            RestorePlacement();
+            if (placement == null)
             {
-                int width = (int)(520 * scale), height = (int)(280 * scale);
-                bounds = new Drawing.Rectangle(area.Left + (area.Width-width)/2,
-                    area.Top + (int)(area.Height * .62) - height/2, width, height);
-                placed = true;
+                var screen = Forms.Screen.FromRectangle(bounds);
+                placement = PopupPlacement.FromPixels(bounds, screen);
+                bounds = placement.Restore(screen.WorkingArea, scale);
             }
-            double fontSize = context.LineHeight > 0 ? context.LineHeight / scale * .8 :
+            double sourceScale = Native.GetDpiForWindow(context.Window) / 96.0;
+            double fontSize = context.LineHeight > 0 ? context.LineHeight / Math.Max(1, sourceScale) * .8 :
                 context.FontPoints > 0 ? context.FontPoints * 96 / 72 : 17;
             body.FontSize = Math.Max(14, Math.Min(26, fontSize));
+            body.Document.LineHeight = body.FontSize * 1.5;
             translation.Clear(); waiting = true; failed = false;
-            body.Text = "正在翻译…";
+            SetText("正在翻译…");
             body.ScrollToHome();
-            Clamp(area);
             Position();
-            ShowWindow(source.Handle, 4);
-            Visible = true;
+            SyncWithOwner();
+            return IsOpen;
         }
 
         public void AppendTranslation(string delta)
         {
-            if (!Visible || failed || String.IsNullOrEmpty(delta)) return;
+            if (!IsOpen || failed || String.IsNullOrEmpty(delta)) return;
             translation.Append(delta);
-            if (waiting) { body.Clear(); waiting = false; }
+            if (waiting) { SetText(""); waiting = false; }
             double offset = body.VerticalOffset;
             body.AppendText(delta);
             body.ScrollToVerticalOffset(offset);
         }
         public void FinishTranslation()
         {
-            if (Visible && waiting) ShowFailure("没有收到译文，请右键重试。");
+            if (IsOpen && waiting) ShowFailure("没有收到译文，请右键重试。");
         }
         public void ShowFailure(string message)
         {
-            if (!Visible) return;
+            if (!IsOpen) return;
             failed = true; waiting = false;
-            body.Text = message + "\n\n右键可重试。";
+            SetText(message + "\n\n右键可重试。");
+        }
+
+        private void SetText(string text)
+        {
+            body.Document.Blocks.Clear();
+            body.Document.Blocks.Add(new Paragraph(new Run(text)));
         }
         public void Dismiss()
         {
-            if (!Visible) return;
+            if (source != null) source.Dispose();
+        }
+
+        private void SourceDisposed(object sender, EventArgs e)
+        {
+            source = null;
+            context = null;
+            dragging = false;
             menu.IsOpen = false;
             paper.ReleaseMouseCapture();
-            ShowWindow(source.Handle, 0);
-            Visible = false;
             if (Dismissed != null) Dismissed(this, EventArgs.Empty);
         }
 
-        private Drawing.Rectangle AvailableArea()
+        public void SyncWithOwner()
         {
-            RECT r;
-            if (!GetWindowRect(context.Window, out r)) return Forms.Screen.FromPoint(context.Anchor).WorkingArea;
-            var owner = Drawing.Rectangle.FromLTRB(r.Left,r.Top,r.Right,r.Bottom);
-            var area = Drawing.Rectangle.Intersect(owner, Forms.Screen.FromHandle(context.Window).WorkingArea);
-            if (!context.ReaderBounds.IsEmpty && context.ReaderBounds.Width > 0)
+            if (!IsOpen) return;
+            IntPtr hwnd = source.Handle;
+            IntPtr owner = context.Window;
+            // Windows can disown a popup when its owner belongs to another thread.
+            if (GetWindow(hwnd, GW_OWNER) != owner || !IsWindow(owner))
             {
-                var reader = context.ReaderBounds;
-                var adjusted = new Drawing.Rectangle((int)reader.X + r.Left-ownerPosition.X,
-                    (int)reader.Y + r.Top-ownerPosition.Y, (int)reader.Width, (int)reader.Height);
-                var intersection = Drawing.Rectangle.Intersect(area, adjusted);
-                if (intersection.Width > 100 && intersection.Height > 80) area = intersection;
+                Dismiss();
+                return;
             }
-            return area;
+            bool show = IsWindowVisible(owner) && !IsIconic(owner);
+            if (!show && menu.IsOpen) menu.IsOpen = false;
+            if (show != IsWindowVisible(hwnd))
+                SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, KeepWindowOrder | SWP_NOMOVE | SWP_NOSIZE |
+                    (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
         }
-        private void Clamp(Drawing.Rectangle area)
+
+        private void RestorePlacement()
         {
-            if (area.Width < 1 || area.Height < 1) return;
-            bounds.Width = Math.Min(area.Width, Math.Max((int)(260*scale),bounds.Width));
-            bounds.Height = Math.Min(area.Height, Math.Max((int)(120*scale),bounds.Height));
-            bounds.X = Math.Max(area.Left,Math.Min(bounds.X,area.Right-bounds.Width));
-            bounds.Y = Math.Max(area.Top,Math.Min(bounds.Y,area.Bottom-bounds.Height));
+            var screen = Forms.Screen.FromPoint(context.Anchor);
+            if (placement != null)
+            {
+                foreach (var candidate in Forms.Screen.AllScreens)
+                    if (candidate.DeviceName == placement.Display) { screen = candidate; break; }
+            }
+            scale = PopupPlacement.Scale(screen);
+            var area = screen.WorkingArea;
+            int width = (int)(520 * scale), height = (int)(280 * scale);
+            bounds = placement != null ? placement.Restore(area, scale) : PopupPlacement.Fit(
+                new Drawing.Rectangle(area.Left + (area.Width-width)/2, area.Top + (int)(area.Height*.62) - height/2,
+                    width, height), area, scale);
         }
-        public void ConstrainToOwner()
+        private void SavePlacement()
         {
-            if (!Visible || dragging) return;
-            var before = bounds;
-            Clamp(AvailableArea());
-            if (before != bounds) Position();
+            var screen = Forms.Screen.FromRectangle(bounds);
+            scale = PopupPlacement.Scale(screen);
+            bounds = PopupPlacement.Fit(bounds, screen.WorkingArea, scale);
+            placement = PopupPlacement.FromPixels(bounds, screen);
+            bounds = placement.Restore(screen.WorkingArea, scale);
+            Position();
+            if (PlacementChanged != null) PlacementChanged(placement);
         }
         private void Position()
         {
-            SetWindowPos(source.Handle, new IntPtr(-1), bounds.X,bounds.Y,bounds.Width,bounds.Height,0x10);
+            SetWindowPos(source.Handle, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height, KeepWindowOrder);
         }
         private int Hit(Point p)
         {
@@ -212,23 +257,31 @@ namespace Translater
                 if ((edges&8)!=0) bottom=Math.Max(bottom+dy,top+(int)(120*scale));
             }
             bounds=Drawing.Rectangle.FromLTRB(left,top,right,bottom);
-            Clamp(AvailableArea()); Position(); e.Handled=true;
+            Position(); e.Handled=true;
         }
         private IntPtr WindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            if (message == 0x21) { handled=true; return new IntPtr(3); }
+            if (message == 0x10) { handled = true; Dismiss(); }
+            if (IsOpen && (message == 0x7e || message == 0x1a || message == 0x2e0))
+                paper.Dispatcher.BeginInvoke((Action)delegate {
+                    if (IsOpen && source.Handle == hwnd && !dragging) { RestorePlacement(); Position(); }
+                });
             return IntPtr.Zero;
         }
         public void Dispose()
         {
             Dismiss();
-            if (source != null) source.Dispose();
+            if (icon != null) icon.Dispose();
         }
-        [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left,Top,Right,Bottom; }
-        [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd,out RECT rect);
-        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
-        [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd,int command);
+        private const int WS_POPUP = unchecked((int)0x80000000), WS_EX_TOOLWINDOW = 0x80, GW_OWNER = 4;
+        private const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOZORDER = 4, SWP_NOACTIVATE = 0x10,
+            SWP_SHOWWINDOW = 0x40, SWP_HIDEWINDOW = 0x80, SWP_NOOWNERZORDER = 0x200;
+        private const uint KeepWindowOrder = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, int command);
+        [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
-        [DllImport("user32.dll",EntryPoint="SetWindowLongPtrW")] private static extern IntPtr SetWindowLongPtr(IntPtr hwnd,int index,IntPtr value);
     }
 }

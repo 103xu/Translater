@@ -1,38 +1,61 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("划译")]
-[assembly: AssemblyDescription("Zotero 桌面划词翻译")]
+[assembly: AssemblyDescription("桌面划词翻译")]
 [assembly: AssemblyProduct("划译")]
-[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyVersion("2.2.3.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace Translater
 {
     internal static class Program
     {
+        internal static Icon LoadIcon(int size)
+        {
+            using (var stream = typeof(Program).Assembly.GetManifestResourceStream("Translater.Icon"))
+            using (var original = new Icon(stream, size, size))
+                return (Icon)original.Clone();
+        }
+
+        [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int processId);
+
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
             System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.SystemDefault;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            bool login = Array.IndexOf(args, "--login") >= 0;
             bool first;
             using (var mutex = new Mutex(true, @"Local\Translater.Huayi.Owner", out first))
             using (var reopen = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Translater.Huayi.Settings"))
             {
                 if (!first)
                 {
-                    reopen.Set();
+                    if (!login)
+                    {
+                        using (var self = System.Diagnostics.Process.GetCurrentProcess())
+                        {
+                            foreach (var process in System.Diagnostics.Process.GetProcessesByName(self.ProcessName))
+                            using (process)
+                                if (process.Id != self.Id && process.SessionId == self.SessionId)
+                                    AllowSetForegroundWindow(process.Id);
+                        }
+                        reopen.Set();
+                    }
                     return;
                 }
                 try
                 {
-                    using (var app = new TrayApp(reopen)) Application.Run(app);
+                    using (var app = new TrayApp(reopen, login)) Application.Run(app);
                 }
                 catch (Exception ex)
                 {
@@ -48,8 +71,11 @@ namespace Translater
     {
         private readonly Control dispatcher = new Control();
         private readonly SelectionMonitor monitor;
-        private readonly TranslationPopup popup = new TranslationPopup();
-        private readonly StatusHint hint = new StatusHint();
+        // Entries stay in opening order. Only the oldest open note writes the shared placement.
+        private readonly List<WindowTranslation> translations = new List<WindowTranslation>();
+        private readonly string placementPath;
+        private PopupPlacement rememberedPlacement;
+        private readonly Func<string, string, Action<string>, CancellationToken, Task> translateAsync;
         private readonly NotifyIcon tray;
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
         private readonly ToolStripMenuItem pause;
@@ -57,127 +83,187 @@ namespace Translater
         private readonly EventWaitHandle reopen;
         private readonly Icon icon;
         private SettingsForm settings;
-        private CancellationTokenSource active;
         private string key;
-        private string lastText;
-        private SelectionContext anchor;
         private bool lastEscape;
         private bool stopping;
+        private bool opened;
+        private string startupError;
 
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
+        [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
 
-        public TrayApp(EventWaitHandle reopen)
+        private sealed class WindowTranslation
         {
+            public readonly TranslationPopup Popup;
+            public SelectionContext Selection;
+            public string Text;
+            public CancellationTokenSource Active;
+
+            public WindowTranslation(SelectionContext selection, PopupPlacement initialPlacement)
+            {
+                Selection = selection;
+                Popup = new TranslationPopup(initialPlacement);
+            }
+
+            public void CancelRequest()
+            {
+                var previous = Active;
+                Active = null;
+                if (previous != null) previous.Cancel();
+            }
+        }
+
+        public TrayApp(EventWaitHandle reopen, bool login) : this(reopen, login, DeepSeek.TranslateAsync) { }
+
+        internal TrayApp(EventWaitHandle reopen, bool login,
+            Func<string, string, Action<string>, CancellationToken, Task> translateAsync, string placementPath = null)
+        {
+            this.translateAsync = translateAsync;
+            this.placementPath = placementPath ?? PopupPlacement.DefaultPath;
+            rememberedPlacement = PopupPlacement.Load(this.placementPath);
             this.reopen = reopen;
             dispatcher.CreateControl();
-            icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            icon = Program.LoadIcon(32);
             monitor = new SelectionMonitor();
-            monitor.Enabled = false;
-            monitor.SelectionStarted += delegate { popup.Dismiss(); };
             monitor.Selected += OnSelection;
-            popup.Dismissed += delegate { CancelTranslation(); };
-            popup.RetryRequested += delegate { if (lastText != null) Translate(lastText, anchor); };
             pause = new ToolStripMenuItem("暂停划词翻译", null, TogglePause);
             menu.Font = AppFonts.Chinese(10);
             menu.Renderer = new ToolStripSystemRenderer();
-            menu.Items.Add(new ToolStripMenuItem("翻译设置…", null, delegate { ShowSettings(null); }));
+            menu.Items.Add(new ToolStripMenuItem("打开划译", null, delegate { OpenMain(); }));
             menu.Items.Add(pause);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(new ToolStripMenuItem("退出划译", null, delegate { ExitThread(); }));
-            tray = new NotifyIcon { Icon = icon, Text = "划译 · Zotero 划词翻译", ContextMenuStrip = menu, Visible = true };
-            tray.DoubleClick += delegate { ShowSettings(null); };
-            string error = null;
+            tray = new NotifyIcon { Icon = icon, ContextMenuStrip = menu, Visible = true };
+            tray.DoubleClick += delegate { OpenMain(); };
             try { key = Credentials.Read(); }
-            catch (Exception ex) { error = ex.Message; }
+            catch (Exception ex) { startupError = ex.Message; }
+            try { SettingsForm.MigrateStartup(); }
+            catch (Exception ex) { startupError = "登录启动设置更新失败。" + ex.Message; }
             UpdateMonitor();
             timer.Interval = 90;
             timer.Tick += Tick;
             timer.Start();
-            if (String.IsNullOrEmpty(key))
-                dispatcher.BeginInvoke((Action)delegate { ShowSettings(error); });
+            if (!login) dispatcher.BeginInvoke((Action)OpenMain);
         }
 
         private void Tick(object sender, EventArgs e)
         {
-            if (reopen.WaitOne(0)) ShowSettings(null);
-            UpdateMonitor();
+            if (reopen.WaitOne(0)) OpenMain();
+            if (!monitor.Enabled && translations.Count == 0) return;
             bool escape = (GetAsyncKeyState((int)Keys.Escape) & 0x8000) != 0;
-            if (escape && !lastEscape) monitor.CancelPending();
-            if (popup.Visible && ((escape && !lastEscape) ||
-                (!SelectionMonitor.IsZoteroForeground() && !popup.ContainsFocus)))
-                popup.Dismiss();
-            popup.ConstrainToOwner();
+            bool dismiss = escape && !lastEscape;
             lastEscape = escape;
+            if (dismiss) monitor.CancelPending();
+            if (translations.Count == 0) return;
+            IntPtr foreground = dismiss ? Native.GetForegroundWindow() : IntPtr.Zero;
+            // Sync can close a note (and remove its entry) during iteration.
+            foreach (var entry in translations.ToArray())
+            {
+                entry.Popup.SyncWithOwner();
+                if (dismiss && entry.Popup.IsOpen && (entry.Selection.Window == foreground || entry.Popup.HasFocus(foreground)))
+                {
+                    dismiss = false;
+                    entry.Popup.Dismiss();
+                }
+            }
         }
 
         private void TogglePause(object sender, EventArgs e)
         {
             pause.Checked = !pause.Checked;
             pause.Text = pause.Checked ? "继续划词翻译" : "暂停划词翻译";
-            if (pause.Checked) popup.Dismiss();
+            if (pause.Checked) CloseAllTranslations();
             UpdateMonitor();
         }
 
         private void UpdateMonitor()
         {
-            monitor.Enabled = !stopping && settings == null && !pause.Checked && !String.IsNullOrEmpty(key)
-                && SelectionMonitor.IsZoteroForeground();
-            hint.UpdateVisibility(monitor.Enabled);
-            tray.Text = String.IsNullOrEmpty(key) ? "划译 · 双击配置 DeepSeek" :
-                pause.Checked ? "划译 · 已暂停" : "划译 · Zotero 划词翻译";
+            pause.Enabled = opened && !String.IsNullOrEmpty(key);
+            monitor.Enabled = !stopping && pause.Enabled && !pause.Checked;
+            tray.Text = !opened ? "划译 · 等待手动开启" : String.IsNullOrEmpty(key) ? "划译 · 双击配置 DeepSeek" :
+                pause.Checked ? "划译 · 已暂停" : "划译 · 全局划词";
+            if (settings != null) settings.SetCaptureState(!String.IsNullOrEmpty(key), pause.Checked);
         }
 
-        private void ShowSettings(string error)
+        private void OpenMain()
         {
+            opened = true;
+            UpdateMonitor();
             if (settings != null)
             {
                 if (settings.WindowState == FormWindowState.Minimized) settings.WindowState = FormWindowState.Normal;
+                ShowWindow(settings.Handle, 5);
                 settings.Activate();
                 return;
             }
-            popup.Dismiss();
-            settings = new SettingsForm(key, error, icon);
-            settings.KeySaved += delegate(string saved) { key = saved; };
+            settings = new SettingsForm(key, startupError, icon);
+            startupError = null;
+            settings.KeySaved += delegate(string saved) {
+                key = saved;
+                CloseAllTranslations();
+                UpdateMonitor();
+            };
             settings.FormClosed += delegate { settings = null; UpdateMonitor(); };
             UpdateMonitor();
             settings.Show();
+            ShowWindow(settings.Handle, 5);
+            settings.Activate();
         }
 
         private void OnSelection(string text, SelectionContext point)
         {
-            if (!monitor.Enabled || !SelectionMonitor.IsZoteroForeground() || String.IsNullOrWhiteSpace(text)) return;
-            int latin = 0, han = 0;
-            foreach (char c in text)
-            {
-                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) latin++;
-                else if (c >= '\u3400' && c <= '\u9fff') han++;
-            }
-            if (latin > 0 && latin > han) Translate(text.Trim(), point);
+            if (monitor.Enabled && Native.GetForegroundWindow() == point.Window) Translate(text.Trim(), point);
         }
 
-        private async void Translate(string text, SelectionContext point)
+        private void Translate(string text, SelectionContext point)
         {
-            CancelTranslation();
+            var entry = translations.FirstOrDefault(item => item.Selection.Window == point.Window);
+            if (entry != null)
+                entry.Popup.SyncWithOwner(); // A closed owner may have had its HWND recycled.
+            if (entry == null || !entry.Popup.IsOpen)
+            {
+                entry = new WindowTranslation(point, rememberedPlacement);
+                translations.Add(entry);
+                entry.Popup.PlacementChanged += delegate(PopupPlacement placement) {
+                    if (translations.Count == 0 || translations[0] != entry) return;
+                    rememberedPlacement = placement;
+                    placement.Save(placementPath);
+                };
+                entry.Popup.Dismissed += delegate { CloseTranslation(entry); };
+                entry.Popup.RetryRequested += delegate { StartRequest(entry, entry.Text, entry.Selection); };
+            }
+            StartRequest(entry, text, point);
+        }
+
+        private async void StartRequest(WindowTranslation entry, string text, SelectionContext point)
+        {
+            entry.CancelRequest();
+            var popup = entry.Popup;
+            if (!popup.BeginTranslation(point))
+            {
+                CloseTranslation(entry);
+                return;
+            }
+            if (rememberedPlacement == null) rememberedPlacement = popup.Placement;
             var request = new CancellationTokenSource();
-            active = request;
-            lastText = text;
-            anchor = point;
-            popup.BeginTranslation(point);
+            entry.Active = request;
+            entry.Text = text;
+            entry.Selection = point;
             // Queue deltas and completion in the same order on the window thread.
             Action<Action> post = action => {
                 if (request.IsCancellationRequested) return;
                 try
                 {
                     dispatcher.BeginInvoke((Action)delegate {
-                        if (active == request && !stopping) action();
+                        if (entry.Active == request && !stopping) action();
                     });
                 }
                 catch (InvalidOperationException) { /* Window closed while streaming. */ }
             };
             try
             {
-                await DeepSeek.TranslateAsync(key, text,
+                await translateAsync(key, text,
                     delta => post(delegate { popup.AppendTranslation(delta); }), request.Token).ConfigureAwait(false);
                 post(popup.FinishTranslation);
             }
@@ -189,7 +275,7 @@ namespace Translater
                 try
                 {
                     dispatcher.BeginInvoke((Action)delegate {
-                        if (active == request) active = null;
+                        if (entry.Active == request) entry.Active = null;
                         request.Dispose();
                     });
                 }
@@ -197,11 +283,18 @@ namespace Translater
             }
         }
 
-        private void CancelTranslation()
+        private void CloseTranslation(WindowTranslation entry)
         {
-            var previous = active;
-            active = null;
-            if (previous != null) previous.Cancel();
+            if (!translations.Remove(entry)) return;
+            // The WPF key handler can dismiss a focused note before the tray timer sees Esc.
+            if ((GetAsyncKeyState((int)Keys.Escape) & 0x8000) != 0) lastEscape = true;
+            entry.CancelRequest();
+            entry.Popup.Dispose();
+        }
+
+        private void CloseAllTranslations()
+        {
+            foreach (var entry in translations.ToArray()) CloseTranslation(entry);
         }
 
         protected override void Dispose(bool disposing)
@@ -211,10 +304,8 @@ namespace Translater
                 stopping = true;
                 timer.Dispose();
                 monitor.Dispose();
-                CancelTranslation();
+                CloseAllTranslations();
                 if (settings != null) settings.Dispose();
-                popup.Dispose();
-                hint.Dispose();
                 tray.Visible = false;
                 tray.Dispose();
                 menu.Dispose();

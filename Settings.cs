@@ -2,102 +2,141 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Threading;
-using System.Windows.Forms;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Forms.Integration;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Microsoft.Win32;
+using Forms = System.Windows.Forms;
+using Size = System.Drawing.Size;
+using Brush = System.Windows.Media.Brush;
+using Image = System.Windows.Controls.Image;
 
 namespace Translater
 {
-    internal sealed class SettingsForm : Form
+    internal sealed class SettingsForm : Forms.Form
     {
-        private static readonly Color Forest = Color.Black;
-        private static readonly Color Ink = Color.Black;
-        private static readonly Color Muted = Color.Black;
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private readonly TextBox secret = new TextBox();
-        private readonly CheckBox startup = new CheckBox();
-        private readonly Label status = new Label();
-        private readonly Button test = new Button();
-        private readonly Button save = new Button();
+        private const int ViewWidth = 484;
+        private readonly FrameworkElement view;
+        private readonly PasswordBox secret;
+        private readonly CheckBox startup;
+        private readonly TextBlock status, stateText, keyHint;
+        private readonly System.Windows.Shapes.Ellipse stateDot;
+        private readonly Border feedback;
+        private readonly Button test;
         private CancellationTokenSource testing;
         private string savedKey;
         public event Action<string> KeySaved;
 
         public SettingsForm(string existing, string error, Icon icon)
         {
-            Text = "划译 · 翻译设置";
+            Text = "划译 · 桌面划词翻译";
             Icon = icon;
-            AutoScaleDimensions = new SizeF(96, 96);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            Font = AppFonts.Chinese(10);
-            ForeColor = Ink;
-            BackColor = Color.White;
-            FormBorderStyle = FormBorderStyle.FixedSingle;
+            AutoScaleMode = Forms.AutoScaleMode.None;
+            BackColor = System.Drawing.Color.FromArgb(245, 246, 242);
+            FormBorderStyle = Forms.FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(420, 230);
+            StartPosition = Forms.FormStartPosition.CenterScreen;
             savedKey = existing;
 
-            AddLabel("DeepSeek API Key", 24, 22, 250, 26, AppFonts.Latin(11), Ink);
-            var keyLink = new LinkLabel { Text = "获取密钥 ↗", Bounds = new Rectangle(291, 22, 105, 26),
-                TextAlign = ContentAlignment.MiddleRight, LinkColor = Forest, ActiveLinkColor = Forest,
-                LinkBehavior = LinkBehavior.HoverUnderline };
-            keyLink.LinkClicked += delegate {
+            var assembly = typeof(SettingsForm).Assembly;
+            using (var markup = assembly.GetManifestResourceStream("Translater.SettingsView.xaml"))
+                view = (FrameworkElement)XamlReader.Load(markup);
+            TextElement.SetFontFamily(view, new System.Windows.Media.FontFamily(
+                new Uri(AppDomain.CurrentDomain.BaseDirectory), "./fonts/#Ubuntu, ./fonts/#Noto Sans CJK SC, Microsoft YaHei UI"));
+            using (var resource = assembly.GetManifestResourceStream("Translater.Icon"))
+            {
+                var frames = new IconBitmapDecoder(resource, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad).Frames;
+                Find<Image>("Brand").Source = frames[frames.Count - 1];
+            }
+            secret = Find<PasswordBox>("Secret");
+            startup = Find<CheckBox>("Startup");
+            status = Find<TextBlock>("Status");
+            stateText = Find<TextBlock>("StateText");
+            stateDot = Find<System.Windows.Shapes.Ellipse>("StateDot");
+            feedback = Find<Border>("Feedback");
+            keyHint = Find<TextBlock>("KeyHint");
+            test = Find<Button>("Test");
+            secret.Password = existing ?? "";
+            startup.IsChecked = IsStartup();
+            test.Click += TestConnection;
+            Find<Button>("Save").Click += Save;
+            Find<Hyperlink>("GetKey").Click += delegate {
                 try { Process.Start(new ProcessStartInfo("https://platform.deepseek.com/api_keys") { UseShellExecute = true }); }
                 catch { SetStatus("请在浏览器中打开 platform.deepseek.com/api_keys。", true); }
             };
-            Controls.Add(keyLink);
-            secret.SetBounds(24, 58, 372, 30);
-            secret.Font = AppFonts.Latin(11);
-            secret.UseSystemPasswordChar = true;
-            secret.AccessibleName = "DeepSeek API Key";
-            secret.Text = existing ?? "";
-            Controls.Add(secret);
-            startup.Text = "登录 Windows 时启动";
-            startup.FlatStyle = FlatStyle.Flat;
-            startup.FlatAppearance.CheckedBackColor = Color.White;
-            startup.SetBounds(24, 101, 300, 29);
-            startup.Checked = IsStartup();
-            Controls.Add(startup);
-            status.SetBounds(24, 233, 372, 65);
-            status.ForeColor = Muted;
-            Controls.Add(status);
-            SetStatus(error, error != null);
-            var footer = new Panel { Bounds = new Rectangle(0, 150, 420, 64), BackColor = Color.White };
-            Controls.Add(footer);
-            StyleButton(test, "测试翻译", 24, 10, 103, false);
-            StyleButton(save, "保存到托盘", 263, 10, 133, true);
-            footer.Controls.Add(test);
-            footer.Controls.Add(save);
-            test.Click += TestConnection;
-            save.Click += Save;
-            secret.TextChanged += delegate {
+            secret.PasswordChanged += delegate {
                 if (testing != null) testing.Cancel();
-                test.Enabled = secret.Text.Trim().Length != 0 && testing == null;
-                SetStatus("", false);
+                RefreshInput();
+                SetStatus(null, false);
             };
-            test.Enabled = !String.IsNullOrEmpty(existing);
-            AcceptButton = save;
+            var scroll = new ScrollViewer { Content = view, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+            Controls.Add(new ElementHost { Dock = Forms.DockStyle.Fill, Child = scroll, TabStop = true });
+            RefreshInput();
+            SetCaptureState(!String.IsNullOrEmpty(existing), false);
+            SetStatus(error, error != null);
+            Shown += delegate { FitView(); };
+            DpiChanged += delegate { BeginInvoke((Action)FitView); };
             FormClosed += delegate { if (testing != null) testing.Cancel(); };
         }
 
-        private void AddLabel(string text, int x, int y, int width, int height, Font font, Color color)
+        private T Find<T>(string name) where T : class
         {
-            Controls.Add(new Label { Text = text, Bounds = new Rectangle(x,y,width,height),
-                Font = font, ForeColor = color, TextAlign = ContentAlignment.MiddleLeft });
+            return (T)view.FindName(name);
         }
 
-        private static void StyleButton(Button button, string text, int x, int y, int width, bool primary)
+        internal void SetCaptureState(bool configured, bool paused)
         {
-            button.Text = text;
-            button.SetBounds(x, y, width, 39);
-            button.FlatStyle = FlatStyle.Flat;
-            button.BackColor = primary ? Forest : Color.White;
-            button.ForeColor = primary ? Color.White : Ink;
-            button.FlatAppearance.BorderColor = primary ? Forest : Color.Black;
-            button.Cursor = Cursors.Hand;
+            stateText.Text = !configured ? "待配置" : paused ? "已暂停" : "划词中";
+            stateDot.Fill = ColorBrush(configured && !paused ? "#B9E399" : "#E2C78C");
         }
 
-        private bool IsStartup()
+        private void RefreshInput()
+        {
+            keyHint.Visibility = secret.Password.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            test.IsEnabled = !String.IsNullOrWhiteSpace(secret.Password) && testing == null;
+        }
+
+        private void FitView()
+        {
+            if (IsDisposed) return;
+            var source = PresentationSource.FromVisual(view);
+            double scale = source != null && source.CompositionTarget != null
+                ? source.CompositionTarget.TransformToDevice.M11
+                : IsHandleCreated ? Native.GetDpiForWindow(Handle) / 96.0 : 1;
+            scale = Math.Max(1, scale);
+            var area = Forms.Screen.FromControl(this).WorkingArea;
+            double width = Math.Min(ViewWidth, Math.Max(200, (area.Width - 32) / scale));
+            view.Measure(new System.Windows.Size(width, double.PositiveInfinity));
+            ClientSize = new Size((int)Math.Ceiling(width * scale),
+                Math.Min((int)Math.Ceiling(view.DesiredSize.Height * scale), Math.Max(120, area.Height - Height + ClientSize.Height)));
+        }
+
+        private static Brush ColorBrush(string hex)
+        {
+            return new SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(hex));
+        }
+
+        private static string LoginCommand { get { return "\"" + Forms.Application.ExecutablePath + "\" --login"; } }
+
+        internal static void MigrateStartup()
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(RunKey))
+            {
+                var command = key == null ? null : key.GetValue("HuayiTranslater") as string;
+                if (command == null || !String.Equals(command.Trim().Trim('"'), Forms.Application.ExecutablePath,
+                    StringComparison.OrdinalIgnoreCase)) return;
+            }
+            using (var key = Registry.CurrentUser.CreateSubKey(RunKey))
+                key.SetValue("HuayiTranslater", LoginCommand);
+        }
+
+        private static bool IsStartup()
         {
             using (var key = Registry.CurrentUser.OpenSubKey(RunKey))
                 return key != null && key.GetValue("HuayiTranslater") != null;
@@ -107,7 +146,7 @@ namespace Translater
         {
             try
             {
-                string value = secret.Text.Trim();
+                string value = secret.Password.Trim();
                 if (value.Length == 0 && String.IsNullOrEmpty(savedKey)) { SetStatus("请先填写 DeepSeek API Key。", true); return; }
                 if (value != savedKey)
                 {
@@ -115,11 +154,11 @@ namespace Translater
                     savedKey = value;
                     if (KeySaved != null) KeySaved(value);
                 }
-                if (startup.Checked || IsStartup())
+                if ((startup.IsChecked == true) != IsStartup())
                 {
                     using (var key = Registry.CurrentUser.CreateSubKey(RunKey))
                     {
-                        if (startup.Checked) key.SetValue("HuayiTranslater", "\"" + Application.ExecutablePath + "\"");
+                        if ((startup.IsChecked == true)) key.SetValue("HuayiTranslater", LoginCommand);
                         else key.DeleteValue("HuayiTranslater", false);
                     }
                 }
@@ -132,12 +171,12 @@ namespace Translater
         {
             var source = new CancellationTokenSource();
             testing = source;
-            test.Enabled = false;
+            test.IsEnabled = false;
             SetStatus("正在翻译测试短句 “The sample is ready.”", false);
             var result = new System.Text.StringBuilder();
             try
             {
-                await DeepSeek.TranslateAsync(secret.Text.Trim(), "The sample is ready.", delta => result.Append(delta), source.Token);
+                await DeepSeek.TranslateAsync(secret.Password.Trim(), "The sample is ready.", delta => result.Append(delta), source.Token);
                 if (!IsDisposed && !source.IsCancellationRequested) SetStatus("连接成功 · " + result.ToString().Trim(), false);
             }
             catch (OperationCanceledException) { }
@@ -145,18 +184,20 @@ namespace Translater
             finally
             {
                 testing = null;
-                if (!IsDisposed) test.Enabled = secret.Text.Trim().Length != 0;
+                if (!IsDisposed) test.IsEnabled = secret.Password.Trim().Length != 0;
                 source.Dispose();
             }
         }
 
         private void SetStatus(string message, bool error)
         {
-            status.Text = message;
-            status.ForeColor = Color.Black;
-            bool showStatus = !String.IsNullOrEmpty(message);
-            status.Visible = showStatus;
-            ClientSize = new Size(ClientSize.Width, (int)Math.Round((showStatus ? 310 : 230) * DeviceDpi / 96f));
+            status.Text = message ?? "";
+            status.Foreground = ColorBrush(error ? "#833D2E" : "#28573F");
+            feedback.Background = ColorBrush(error ? "#FAEBE6" : "#ECF3E8");
+            feedback.Visibility = String.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
+            view.UpdateLayout();
+            view.InvalidateMeasure();
+            FitView();
         }
     }
 }

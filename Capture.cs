@@ -15,13 +15,13 @@ namespace Translater
     internal sealed class SelectionMonitor : IDisposable
     {
         public event Action<string, SelectionContext> Selected;
-        public event Action<Point> SelectionStarted;
         private readonly Control dispatcher = new Control();
         private readonly Native.MouseHook callback;
+        private readonly Native.ForegroundHook foregroundCallback;
         private readonly SemaphoreSlim captures = new SemaphoreSlim(1);
         private readonly IntPtr dispatcherHandle;
-        private IntPtr hook;
-        private volatile bool enabled = true;
+        private IntPtr hook, foregroundHook, pendingWindow;
+        private volatile bool enabled;
         private bool disposed;
         private int revision;
         private IntPtr dragWindow, previousWindow;
@@ -33,9 +33,9 @@ namespace Translater
         {
             dispatcherHandle = dispatcher.Handle;
             callback = OnMouse;
-            hook = Native.SetWindowsHookEx(14, callback, Native.GetModuleHandle(null), 0);
-            if (hook == IntPtr.Zero)
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+            foregroundCallback = delegate(IntPtr handle, uint kind, IntPtr window, int obj, int child, uint thread, uint time) {
+                if (pendingWindow != IntPtr.Zero && window != pendingWindow) CancelPending();
+            };
         }
 
         public bool Enabled
@@ -44,15 +44,22 @@ namespace Translater
             set
             {
                 if (enabled == value) return;
+                if (value)
+                {
+                    hook = Native.SetWindowsHookEx(14, callback, Native.GetModuleHandle(null), 0);
+                    if (hook == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    foregroundHook = Native.SetWinEventHook(3, 3, IntPtr.Zero, foregroundCallback, 0, 0, 0);
+                }
+                else
+                {
+                    Native.UnhookWindowsHookEx(hook);
+                    if (foregroundHook != IntPtr.Zero) Native.UnhookWinEvent(foregroundHook);
+                    hook = foregroundHook = pendingWindow = IntPtr.Zero;
+                }
                 enabled = value;
                 Interlocked.Increment(ref revision);
                 dragWindow = previousWindow = IntPtr.Zero;
             }
-        }
-
-        public static bool IsZoteroForeground()
-        {
-            return Native.IsZoteroWindow(Native.GetForegroundWindow());
         }
 
         private IntPtr OnMouse(int code, IntPtr message, IntPtr info)
@@ -66,6 +73,7 @@ namespace Translater
                     var window = Native.GetAncestor(Native.WindowFromPoint(mouse.point), 2);
                     var foreground = Native.GetForegroundWindow();
                     // Invalidate an older capture as soon as another press arrives.
+                    if (kind == 0x201) pendingWindow = IntPtr.Zero;
                     int ticket = kind == 0x201 ? Interlocked.Increment(ref revision) : revision;
                     dispatcher.BeginInvoke((Action)delegate
                     {
@@ -82,7 +90,7 @@ namespace Translater
             if (kind == 0x201)
             {
                 dragWindow = IntPtr.Zero;
-                if (window == IntPtr.Zero || !Native.IsZoteroWindow(window))
+                if (window == IntPtr.Zero || Native.SameProcess(window, dispatcherHandle))
                 {
                     previousWindow = IntPtr.Zero;
                     return;
@@ -95,8 +103,6 @@ namespace Translater
                 dragWindow = previousWindow = window;
                 previousDown = down;
                 previousTime = mouse.time;
-                var started = SelectionStarted;
-                if (started != null) started(down);
                 return;
             }
             bool sameWindow = dragWindow != IntPtr.Zero && dragWindow == window && window == foreground;
@@ -121,6 +127,7 @@ namespace Translater
 
         private async void CaptureAsync(Point start, Point end, IntPtr window, int ticket)
         {
+            pendingWindow = window;
             await Task.Delay(60);
             if (!StillCurrent(window, ticket)) return;
             await captures.WaitAsync();
@@ -130,44 +137,79 @@ namespace Translater
                 var context = await Task.Run(delegate {
                     var result = new SelectionContext { Window = window, Anchor = end };
                     InspectPoint(start, end, result);
-                    if (!result.IsReader && start != end) InspectPoint(end, end, result);
                     return result;
                 });
-                if (!context.IsReader || !StillCurrent(window, ticket)) return;
-                string text = await Task.Run(delegate {
-                    return ClipboardCapture.Copy(window, dispatcherHandle,
-                        delegate { return StillCurrent(window, ticket); });
-                });
-                if (!StillCurrent(window, ticket) || String.IsNullOrWhiteSpace(text)) return;
+                if (!StillCurrent(window, ticket)) return;
+                string text = context.SelectedText;
+                if (text == null && context.CanCopy)
+                    text = await Task.Run(delegate {
+                        return ClipboardCapture.Copy(window, dispatcherHandle, delegate { return StillCurrent(window, ticket); });
+                    });
+                if (!StillCurrent(window, ticket) || !IsEnglish(text)) return;
+                if (context.SelectedText != null)
+                {
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        try { Clipboard.SetDataObject(text, true, 0, 0); break; }
+                        catch (ExternalException)
+                        {
+                            if (attempt >= 3) return;
+                        }
+                        await Task.Delay(25);
+                        if (!StillCurrent(window, ticket)) return;
+                    }
+                }
+                if (!StillCurrent(window, ticket)) return;
                 var handler = Selected;
                 if (handler != null) handler(text.Trim(), context);
             }
             catch (ElementNotAvailableException) { }
             catch (COMException) { }
             catch (InvalidOperationException) { }
-            finally { captures.Release(); }
+            catch (UnauthorizedAccessException) { }
+            catch (NotSupportedException) { }
+            catch (ArgumentException) { }
+            finally
+            {
+                if (ticket == revision) pendingWindow = IntPtr.Zero;
+                captures.Release();
+            }
+        }
+
+        internal static bool IsEnglish(string text)
+        {
+            if (String.IsNullOrWhiteSpace(text)) return false;
+            int latin = 0, han = 0;
+            foreach (char c in text)
+            {
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) latin++;
+                else if (c >= '\u3400' && c <= '\u9fff') han++;
+            }
+            return latin > han;
         }
 
         private static void InspectPoint(Point point, Point end, SelectionContext result)
         {
+            if (Native.GetAncestor(Native.WindowFromPoint(point), 2) != result.Window ||
+                Native.GetAncestor(Native.WindowFromPoint(end), 2) != result.Window) return;
             AutomationElement element = AutomationElement.FromPoint(new System.Windows.Point(point.X, point.Y));
             var elements = new List<AutomationElement>();
-            bool reader = false;
+            bool textArea = false;
+            var focus = AutomationElement.FocusedElement;
+            if (focus != null && focus.Current.IsPassword) return;
             for (int depth = 0; depth < 40 && element != null; depth++)
             {
                 var current = element.Current;
                 var type = current.ControlType;
-                // Gecko's PDF text layer contains Edit controls, even in read-only PDFs.
                 if (current.IsPassword || type == ControlType.DataItem || type == ControlType.TreeItem
-                    || type == ControlType.Button || type == ControlType.MenuItem) break;
-                if (current.AutomationId == "viewerContainer" || (type == ControlType.Document
-                    && current.Name == "PDF.js viewer")) { reader = true; result.ReaderBounds = current.BoundingRectangle; }
-                if (type == ControlType.Window) break;
+                    || type == ControlType.Button || type == ControlType.MenuItem || type == ControlType.ScrollBar
+                    || type == ControlType.TitleBar || type == ControlType.Thumb) return;
+                if (type == ControlType.Edit || type == ControlType.Document) textArea = true;
                 elements.Add(element);
+                if (type == ControlType.Window) break;
                 element = TreeWalker.RawViewWalker.GetParent(element);
             }
-            if (!reader) return;
-            result.IsReader = true;
+            bool queriedSelection = false, partialSelection = false;
             foreach (var item in elements)
             {
                 object pattern;
@@ -176,24 +218,37 @@ namespace Translater
                 {
                     var textPattern = (TextPattern)pattern;
                     if (textPattern.SupportedTextSelection == SupportedTextSelection.None) continue;
-                    foreach (var range in textPattern.GetSelection())
+                    var ranges = textPattern.GetSelection();
+                    queriedSelection = true;
+                    foreach (var range in ranges)
                     {
-                        object size = range.GetAttributeValue(TextPattern.FontSizeAttribute);
-                        if (size is double) result.FontPoints = (double)size;
+                        bool atStart = false, atEnd = false;
+                        double height = 0;
                         foreach (var rect in range.GetBoundingRectangles())
                         {
                             var margin = rect;
                             margin.Inflate(12, 10);
-                            if (!margin.Contains(point.X, point.Y) && !margin.Contains(end.X, end.Y)) continue;
-                            if (rect.Height > 0 && rect.Height < 200)
-                                result.LineHeight = rect.Height;
-                            return;
+                            atStart |= margin.Contains(point.X, point.Y);
+                            atEnd |= margin.Contains(end.X, end.Y);
+                            if (rect.Height > 0 && rect.Height < 200) height = rect.Height;
                         }
+                        if (!atStart && !atEnd) continue;
+                        string selected = range.GetText(ClipboardCapture.MaxChars + 1);
+                        if (String.IsNullOrWhiteSpace(selected) || selected.Length > ClipboardCapture.MaxChars) continue;
+                        // Some readers expose one TextPattern per span. A parent or Copy
+                        // can provide the whole selection when a drag crossed several spans.
+                        if (!atStart || !atEnd) { partialSelection = true; continue; }
+                        result.SelectedText = selected;
+                        result.LineHeight = height;
+                        object size = range.GetAttributeValue(TextPattern.FontSizeAttribute);
+                        if (size is double) result.FontPoints = (double)size;
+                        return;
                     }
                 }
                 catch (InvalidOperationException) { }
                 catch (COMException) { }
             }
+            result.CanCopy = textArea && (!queriedSelection || partialSelection) && !Native.IsTerminal(result.Window);
         }
 
         public void Dispose()
@@ -201,8 +256,6 @@ namespace Translater
             if (disposed) return;
             disposed = true;
             Enabled = false;
-            if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
-            hook = IntPtr.Zero;
             dispatcher.Dispose();
         }
     }
@@ -211,14 +264,15 @@ namespace Translater
     {
         public IntPtr Window;
         public Point Anchor;
-        public bool IsReader;
-        public System.Windows.Rect ReaderBounds;
+        public string SelectedText;
+        public bool CanCopy;
         public double LineHeight;
         public double FontPoints;
     }
 
     internal static class ClipboardCapture
     {
+        internal const int MaxChars = 2 * 1024 * 1024;
         public static string Copy(IntPtr window, IntPtr owner, Func<bool> stillCurrent)
         {
             if (!stillCurrent()) return null;
@@ -245,7 +299,7 @@ namespace Translater
             var handle = Native.GetClipboardData(13);
             if (handle == IntPtr.Zero) return null;
             ulong length = Native.GlobalSize(handle).ToUInt64() / 2;
-            if (length == 0 || length > 2 * 1024 * 1024) return null;
+            if (length == 0 || length > MaxChars + 1) return null;
             var pointer = Native.GlobalLock(handle);
             if (pointer == IntPtr.Zero) return null;
             try
@@ -310,26 +364,24 @@ namespace Translater
             return GetWindowThreadProcessId(left, out a) != 0 && GetWindowThreadProcessId(right, out b) != 0 && a == b;
         }
 
-        internal static bool IsZoteroWindow(IntPtr window)
+        internal static bool IsTerminal(IntPtr window)
         {
-            uint pid;
-            if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out pid) == 0) return false;
-            try
-            {
-                using (var process = Process.GetProcessById((int)pid))
-                    return String.Equals(process.ProcessName, "zotero", StringComparison.OrdinalIgnoreCase);
-            }
-            catch (ArgumentException) { return false; }
-            catch (InvalidOperationException) { return false; }
-            catch (Win32Exception) { return false; }
+            var name = new StringBuilder(128);
+            GetClassName(window, name, name.Capacity);
+            return name.ToString() == "ConsoleWindowClass" || name.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS";
         }
 
+        internal delegate void ForegroundHook(IntPtr hook, uint kind, IntPtr window, int obj, int child, uint thread, uint time);
+        [DllImport("user32.dll")] internal static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, ForegroundHook callback, uint process, uint thread, uint flags);
+        [DllImport("user32.dll")] internal static extern bool UnhookWinEvent(IntPtr hook);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
         internal delegate IntPtr MouseHook(int code, IntPtr message, IntPtr info);
         [DllImport("user32.dll", SetLastError = true)] internal static extern IntPtr SetWindowsHookEx(int id, MouseHook callback, IntPtr module, uint thread);
         [DllImport("user32.dll")] internal static extern bool UnhookWindowsHookEx(IntPtr hook);
         [DllImport("user32.dll")] internal static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr info);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] internal static extern IntPtr GetModuleHandle(string name);
         [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] internal static extern uint GetDpiForWindow(IntPtr window);
         [DllImport("user32.dll")] internal static extern IntPtr WindowFromPoint(Point point);
         [DllImport("user32.dll")] internal static extern IntPtr GetAncestor(IntPtr window, uint flags);
         [DllImport("user32.dll")] internal static extern uint GetDoubleClickTime();
