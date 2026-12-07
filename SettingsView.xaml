@@ -42,7 +42,7 @@
             <Image x:Name="Brand" Width="38" Height="38" Margin="0,0,11,0" VerticalAlignment="Center"/>
             <TextBlock Text="划译" FontSize="29" Foreground="White"/>
           </StackPanel>
-          <TextBlock Text="选中英文，松手查看中文译文。" FontSize="13" Foreground="#D6E5D9" Margin="0,8,0,0"/>
+          <TextBlock x:Name="SelectionHint" TextWrapping="Wrap" FontSize="13" Foreground="#D6E5D9" Margin="0,8,0,0"/>
         </StackPanel>
         <Border Grid.Column="1" VerticalAlignment="Top" Background="#2B5748" CornerRadius="12" Padding="10,4">
           <StackPanel Orientation="Horizontal">

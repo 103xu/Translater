@@ -41,6 +41,34 @@ internal static class Smoke
     {
         obj.GetType().GetMethod(method, BindingFlags.NonPublic | BindingFlags.Instance).Invoke(obj, args);
     }
+    private static void CheckMainCenter()
+    {
+        var screen = Forms.Screen.FromPoint(Forms.Cursor.Position);
+        using (var icon = Program.LoadIcon(32))
+        using (var form = new SettingsForm(null, null, icon))
+        {
+            form.OpenCentered();
+            Forms.Application.DoEvents();
+            var bounds = form.Bounds;
+            var display = screen.Bounds;
+            var area = screen.WorkingArea;
+            int expectedLeft = Math.Max(area.Left, Math.Min(display.Left + (display.Width - bounds.Width) / 2, area.Right - bounds.Width));
+            int expectedTop = Math.Max(area.Top, Math.Min(display.Top + (display.Height - bounds.Height) / 2, area.Bottom - bounds.Height));
+            Check(form.WindowState == Forms.FormWindowState.Normal && bounds.X == expectedLeft && bounds.Y == expectedTop,
+                "main window opens centered on the full display");
+            double scale = Native.GetDpiForWindow(form.Handle) / 96.0;
+            if (area.Width >= 484 * scale + 32)
+                Check(Math.Abs(form.ClientSize.Width - 484 * scale) <= 1, "main window keeps its original layout width");
+            form.Location = area.Location;
+            form.WindowState = Forms.FormWindowState.Minimized;
+            form.OpenCentered();
+            Forms.Application.DoEvents();
+            Check(form.Bounds == bounds && form.WindowState == Forms.FormWindowState.Normal,
+                "reopening the minimized main window restores the same centered bounds");
+            Console.WriteLine("Display " + display + ", main window " + bounds);
+        }
+    }
+
     private static void CheckTray()
     {
         using (var signal = new EventWaitHandle(false, EventResetMode.AutoReset))
@@ -254,6 +282,7 @@ internal static class Smoke
         try
         {
             Forms.Application.EnableVisualStyles();
+            if (Array.IndexOf(args, "--main-center") >= 0) { CheckMainCenter(); return 0; }
             CheckWindowPositions();
             if (Array.IndexOf(args, "--positions") >= 0) return 0;
             CheckTray();

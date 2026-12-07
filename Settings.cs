@@ -40,7 +40,7 @@ namespace Translater
             BackColor = System.Drawing.Color.FromArgb(245, 246, 242);
             FormBorderStyle = Forms.FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            StartPosition = Forms.FormStartPosition.CenterScreen;
+            StartPosition = Forms.FormStartPosition.Manual;
             savedKey = existing;
 
             var assembly = typeof(SettingsForm).Assembly;
@@ -80,7 +80,6 @@ namespace Translater
             RefreshInput();
             SetCaptureState(!String.IsNullOrEmpty(existing), false);
             SetStatus(error, error != null);
-            Shown += delegate { FitView(); };
             DpiChanged += delegate { BeginInvoke((Action)FitView); };
             FormClosed += delegate { if (testing != null) testing.Cancel(); };
         }
@@ -90,8 +89,10 @@ namespace Translater
             return (T)view.FindName(name);
         }
 
-        internal void SetCaptureState(bool configured, bool paused)
+        internal void SetCaptureState(bool configured, bool paused, bool hotkeyUnavailable = false)
         {
+            Find<TextBlock>("SelectionHint").Text = hotkeyUnavailable ? "快捷键 Ctrl+Alt+T 不可用，仍可鼠标划词。"
+                : "选中英文后松手，或按 Ctrl+Alt+T 翻译。";
             stateText.Text = !configured ? "待配置" : paused ? "已暂停" : "划词中";
             stateDot.Fill = ColorBrush(configured && !paused ? "#B9E399" : "#E2C78C");
         }
@@ -100,6 +101,29 @@ namespace Translater
         {
             keyHint.Visibility = secret.Password.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             test.IsEnabled = !String.IsNullOrWhiteSpace(secret.Password) && testing == null;
+        }
+
+        internal void OpenCentered()
+        {
+            var screen = Forms.Screen.FromPoint(Forms.Cursor.Position);
+            if (WindowState == Forms.FormWindowState.Minimized) WindowState = Forms.FormWindowState.Normal;
+            // Create or move the window on the target display before measuring its WPF content at that DPI.
+            if (!Visible || Forms.Screen.FromControl(this).DeviceName != screen.DeviceName) CenterOn(screen);
+            Show();
+            FitView();
+            CenterOn(screen);
+            Activate();
+        }
+
+        private void CenterOn(Forms.Screen screen)
+        {
+            var bounds = screen.Bounds;
+            var work = screen.WorkingArea;
+            int left = bounds.Left + (bounds.Width - Width) / 2;
+            int top = bounds.Top + (bounds.Height - Height) / 2;
+            Location = new System.Drawing.Point(
+                Math.Max(work.Left, Math.Min(left, work.Right - Width)),
+                Math.Max(work.Top, Math.Min(top, work.Bottom - Height)));
         }
 
         private void FitView()

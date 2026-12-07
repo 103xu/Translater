@@ -11,7 +11,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("划译")]
 [assembly: AssemblyDescription("桌面划词翻译")]
 [assembly: AssemblyProduct("划译")]
-[assembly: AssemblyVersion("2.2.3.0")]
+[assembly: AssemblyVersion("2.2.5.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace Translater
@@ -91,7 +91,6 @@ namespace Translater
 
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
-        [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
 
         private sealed class WindowTranslation
         {
@@ -183,7 +182,8 @@ namespace Translater
             monitor.Enabled = !stopping && pause.Enabled && !pause.Checked;
             tray.Text = !opened ? "划译 · 等待手动开启" : String.IsNullOrEmpty(key) ? "划译 · 双击配置 DeepSeek" :
                 pause.Checked ? "划译 · 已暂停" : "划译 · 全局划词";
-            if (settings != null) settings.SetCaptureState(!String.IsNullOrEmpty(key), pause.Checked);
+            if (settings != null) settings.SetCaptureState(!String.IsNullOrEmpty(key), pause.Checked,
+                monitor.Enabled && !monitor.HotkeyRegistered);
         }
 
         private void OpenMain()
@@ -192,9 +192,7 @@ namespace Translater
             UpdateMonitor();
             if (settings != null)
             {
-                if (settings.WindowState == FormWindowState.Minimized) settings.WindowState = FormWindowState.Normal;
-                ShowWindow(settings.Handle, 5);
-                settings.Activate();
+                settings.OpenCentered();
                 return;
             }
             settings = new SettingsForm(key, startupError, icon);
@@ -206,9 +204,7 @@ namespace Translater
             };
             settings.FormClosed += delegate { settings = null; UpdateMonitor(); };
             UpdateMonitor();
-            settings.Show();
-            ShowWindow(settings.Handle, 5);
-            settings.Activate();
+            settings.OpenCentered();
         }
 
         private void OnSelection(string text, SelectionContext point)
